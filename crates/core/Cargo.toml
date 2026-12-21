@@ -1,0 +1,16 @@
+[package]
+name = "tpc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Prix et recherche d'objets Escape from Tarkov (données tarkov.dev)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+strsim = "0.11"
+thiserror = "2"
+ureq = { version = "3", features = ["gzip", "brotli"] }
+
+[dev-dependencies]
+tempfile = "3"

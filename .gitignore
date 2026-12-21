@@ -36,3 +36,6 @@ unrecognized_log.txt
 # OS generated files
 Thumbs.db
 Desktop.ini
+
+# Rust
+/target/
