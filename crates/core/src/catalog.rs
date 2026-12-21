@@ -24,7 +24,7 @@ pub struct TraderPrice {
     pub price_rub: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     pub id: String,
     pub name: String,

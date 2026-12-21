@@ -1,0 +1,498 @@
+//! Fil de travail : capture, détection, OCR, recherche. L'interface ne fait qu'afficher `View`.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use tpc_core::{
+    Catalog, Client, GameMode, Item, Lang, Loaded, MatchOutcome, Matcher, Store, load, load_cached,
+};
+use tpc_vision::{Frame, Reader, TitleImage, find_title_bars};
+
+use crate::capture::Screen;
+use crate::settings::Settings;
+
+const REFRESH: Duration = Duration::from_secs(15 * 60);
+const RETRY: Duration = Duration::from_secs(60);
+/// Durée d'affichage après un scan manuel, quand l'auto-scan est coupé.
+const MANUAL_DISPLAY: Duration = Duration::from_secs(12);
+const MESSAGE_DISPLAY: Duration = Duration::from_secs(3);
+
+pub enum Command {
+    Scan,
+    Dismiss,
+    Configure(Box<Settings>),
+    Data(Box<Data>),
+    DataError(GameMode, Lang, String),
+}
+
+/// Catalogue prêt à l'emploi.
+pub struct Data {
+    pub mode: GameMode,
+    pub lang: Lang,
+    pub loaded: Loaded,
+    pub matcher: Matcher,
+}
+
+impl Data {
+    pub fn new(mode: GameMode, lang: Lang, loaded: Loaded) -> Self {
+        let matcher = Matcher::new(&loaded.catalog);
+        Self {
+            mode,
+            lang,
+            loaded,
+            matcher,
+        }
+    }
+
+    fn catalog(&self) -> &Catalog {
+        &self.loaded.catalog
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Content {
+    #[default]
+    Hidden,
+    Item(Box<Item>),
+    /// Plusieurs objets possibles.
+    Choices(Vec<Item>),
+    NoWindow,
+    Unknown(String),
+    Loading,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DataInfo {
+    pub items: usize,
+    pub stale: bool,
+    pub fetched_at: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct View {
+    pub content: Content,
+    pub mode: Option<GameMode>,
+    pub data: Option<DataInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct SharedView(Arc<Mutex<View>>);
+
+impl SharedView {
+    pub fn lock(&self) -> MutexGuard<'_, View> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub struct Engine {
+    settings: Settings,
+    screen: Box<dyn Screen>,
+    reader: Reader,
+    data: Option<Data>,
+    titles: Vec<TitleImage>,
+    content: Content,
+    hide_at: Option<Instant>,
+    error: Option<String>,
+}
+
+impl Engine {
+    pub fn new(settings: Settings, screen: Box<dyn Screen>, reader: Reader) -> Self {
+        Self {
+            settings,
+            screen,
+            reader,
+            data: None,
+            titles: Vec::new(),
+            content: Content::Hidden,
+            hide_at: None,
+            error: None,
+        }
+    }
+
+    pub fn view(&self) -> View {
+        View {
+            content: self.content.clone(),
+            mode: self.settings.mode,
+            data: self.data.as_ref().map(|d| DataInfo {
+                items: d.catalog().items.len(),
+                stale: d.loaded.stale,
+                fetched_at: d.loaded.fetched_at,
+            }),
+            error: self.error.clone(),
+        }
+    }
+
+    pub fn configure(&mut self, settings: Settings) {
+        // Ne jamais laisser à l'écran un prix de l'autre mode.
+        if (settings.mode, settings.lang) != (self.settings.mode, self.settings.lang) {
+            self.data = None;
+            self.error = None;
+            self.hide();
+        }
+        if settings.auto_scan != self.settings.auto_scan {
+            self.hide();
+        }
+        self.settings = settings;
+    }
+
+    pub fn set_data(&mut self, data: Data) {
+        if Some(data.mode) == self.settings.mode && data.lang == self.settings.lang {
+            self.error = data.loaded.warning.clone();
+            self.data = Some(data);
+            // Réaffiche l'objet en cours avec les nouveaux prix.
+            self.titles.clear();
+        }
+    }
+
+    pub fn dismiss(&mut self) {
+        self.content = Content::Hidden;
+        self.hide_at = None;
+    }
+
+    fn hide(&mut self) {
+        self.dismiss();
+        self.titles.clear();
+    }
+
+    /// Efface ce qui est arrivé au bout de sa durée d'affichage.
+    pub fn expire(&mut self, now: Instant) {
+        if self.hide_at.is_some_and(|at| now >= at) {
+            self.dismiss();
+        }
+    }
+
+    fn show(&mut self, content: Content, duration: Option<Duration>) {
+        self.content = content;
+        self.hide_at = duration.map(|d| Instant::now() + d);
+    }
+
+    pub fn scan(&mut self, manual: bool) {
+        if self.data.is_none() {
+            if manual && self.settings.mode.is_some() {
+                self.show(Content::Loading, Some(MESSAGE_DISPLAY));
+            }
+            return;
+        }
+        match self.try_scan(manual) {
+            Ok(()) => {}
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn try_scan(&mut self, manual: bool) -> Result<(), String> {
+        let capture = self.screen.capture(self.settings.monitor.as_deref())?;
+        let frame = Frame::new(
+            &capture.data,
+            capture.width,
+            capture.height,
+            capture.width * 4,
+            capture.format,
+        )
+        .ok_or("capture invalide")?;
+        let titles: Vec<_> = find_title_bars(&frame)
+            .into_iter()
+            .map(|b| b.title)
+            .collect();
+        if titles.is_empty() {
+            self.titles.clear();
+            if manual {
+                self.show(Content::NoWindow, Some(MESSAGE_DISPLAY));
+            } else if self.hide_at.is_none() {
+                self.dismiss();
+            }
+            return Ok(());
+        }
+        if !manual && titles == self.titles {
+            return Ok(());
+        }
+
+        let mut first_text = None;
+        let mut content = None;
+        for title in &titles {
+            let text = self.reader.read(title).map_err(|e| e.to_string())?.text;
+            content = self.lookup(&text);
+            if content.is_some() {
+                break;
+            }
+            first_text.get_or_insert(text);
+        }
+        self.titles = titles;
+        // En auto-scan, l'objet reste affiché tant que sa fenêtre est ouverte.
+        let duration = (!self.settings.auto_scan).then_some(MANUAL_DISPLAY);
+        match content {
+            Some(content) => self.show(content, duration),
+            None if manual => self.show(
+                Content::Unknown(first_text.unwrap_or_default()),
+                Some(MESSAGE_DISPLAY),
+            ),
+            None => self.dismiss(),
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, text: &str) -> Option<Content> {
+        let data = self.data.as_ref()?;
+        let item = |index: usize| data.catalog().items.get(index).cloned();
+        match data.matcher.find(text) {
+            MatchOutcome::None => None,
+            MatchOutcome::Unique { index, .. } => item(index).map(|i| Content::Item(Box::new(i))),
+            MatchOutcome::Ambiguous { candidates } => Some(Content::Choices(
+                candidates.iter().filter_map(|c| item(c.0)).collect(),
+            )),
+        }
+    }
+}
+
+/// Boucle du fil de travail. S'arrête quand l'interface ferme le canal.
+pub fn run(
+    mut engine: Engine,
+    commands: Receiver<Command>,
+    sender: Sender<Command>,
+    cache: PathBuf,
+    shared: SharedView,
+    on_change: impl Fn(),
+) {
+    let mut reload_at = Some(Instant::now());
+    let mut scan_at = Instant::now();
+    loop {
+        let now = Instant::now();
+        if let (Some(at), Some(mode)) = (reload_at, engine.settings.mode)
+            && now >= at
+        {
+            let first = engine.data.is_none();
+            spawn_loader(
+                mode,
+                engine.settings.lang,
+                first,
+                cache.clone(),
+                sender.clone(),
+            );
+            reload_at = Some(now + REFRESH);
+        }
+
+        let interval = Duration::from_millis(engine.settings.interval_ms.clamp(100, 5000));
+        let wait = if engine.settings.auto_scan {
+            scan_at.saturating_duration_since(now)
+        } else {
+            interval
+        };
+        match commands.recv_timeout(wait) {
+            Ok(Command::Scan) => engine.scan(true),
+            Ok(Command::Dismiss) => engine.dismiss(),
+            Ok(Command::Configure(settings)) => {
+                let before = (engine.settings.mode, engine.settings.lang);
+                engine.configure(*settings);
+                if before != (engine.settings.mode, engine.settings.lang) {
+                    reload_at = Some(Instant::now());
+                }
+            }
+            Ok(Command::Data(data)) => {
+                if data.loaded.warning.is_some() {
+                    reload_at = Some(Instant::now() + RETRY);
+                }
+                engine.set_data(*data);
+            }
+            Ok(Command::DataError(mode, lang, error)) => {
+                if (Some(mode), lang) == (engine.settings.mode, engine.settings.lang) {
+                    engine.error = Some(error);
+                    reload_at = Some(Instant::now() + RETRY);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if engine.settings.auto_scan {
+                    engine.scan(false);
+                    scan_at = Instant::now() + interval;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        engine.expire(Instant::now());
+
+        let view = engine.view();
+        let mut current = shared.lock();
+        let changed = current.content != view.content
+            || current.mode != view.mode
+            || current.error != view.error
+            || current.data.as_ref().map(|d| d.fetched_at)
+                != view.data.as_ref().map(|d| d.fetched_at);
+        *current = view;
+        drop(current);
+        if changed {
+            on_change();
+        }
+    }
+}
+
+/// Charge les prix hors du fil de travail : d'abord le cache, puis l'API.
+fn spawn_loader(
+    mode: GameMode,
+    lang: Lang,
+    use_cache: bool,
+    cache: PathBuf,
+    sender: Sender<Command>,
+) {
+    std::thread::spawn(move || {
+        let store = Store::new(cache);
+        let send = |loaded| {
+            let data = Box::new(Data::new(mode, lang, loaded));
+            let _ = sender.send(Command::Data(data));
+        };
+        if use_cache && let Ok(loaded) = load_cached(&store, mode, lang) {
+            send(loaded);
+        }
+        match load(&Client::default(), &store, mode, lang) {
+            Ok(loaded) => send(loaded),
+            Err(e) => {
+                let _ = sender.send(Command::DataError(mode, lang, e.to_string()));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::Capture;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use tpc_vision::PixelFormat;
+
+    /// Écran vide, ou titre public de la v1 replacé dans une fenêtre dessinée.
+    fn picture(window: bool) -> Capture {
+        let (w, h) = (1300, 400);
+        let mut image = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 255]));
+        if window {
+            let source =
+                image::load_from_memory(include_bytes!("../../../docs/images/overlay.png"))
+                    .unwrap()
+                    .to_rgba8();
+            for (x, y) in (0..1060).flat_map(|x| (0..27).map(move |y| (x, y))) {
+                image.put_pixel(100 + x, 60 + y, image::Rgba([25, 27, 27, 255]));
+            }
+            for (x, y) in (0..240).flat_map(|x| (0..23).map(move |y| (x, y))) {
+                let p = *source.get_pixel(5 + x, 5 + y);
+                if p.0[0] > 60 {
+                    image.put_pixel(105 + x, 62 + y, p);
+                }
+            }
+            for (x, y) in (0..32).flat_map(|x| (0..22).map(move |y| (x, y))) {
+                image.put_pixel(1120 + x, 63 + y, image::Rgba([70, 12, 14, 255]));
+            }
+        }
+        Capture {
+            data: image.into_raw(),
+            width: w as usize,
+            height: h as usize,
+            format: PixelFormat::Rgba,
+        }
+    }
+
+    struct FakeScreen(Rc<RefCell<bool>>);
+
+    impl Screen for FakeScreen {
+        fn capture(&mut self, _: Option<&str>) -> Result<Capture, String> {
+            Ok(picture(*self.0.borrow()))
+        }
+    }
+
+    fn data(mode: GameMode, price: i64) -> Data {
+        let items = format!(
+            r#"{{"data":{{"items":{{"a":{{"id":"a","name":"n","normalizedName":"x","lastLowPrice":{price}}}}}}}}}"#
+        );
+        let catalog = Catalog::parse(
+            items.as_bytes(),
+            br#"{"data":{"n":"Rechargeable battery"}}"#,
+            br#"{"data":{}}"#,
+        )
+        .unwrap();
+        Data::new(
+            mode,
+            Lang::Fr,
+            Loaded {
+                catalog,
+                stale: false,
+                fetched_at: 1,
+                warning: None,
+            },
+        )
+    }
+
+    fn engine(auto_scan: bool) -> (Engine, Rc<RefCell<bool>>) {
+        let window = Rc::new(RefCell::new(true));
+        let settings = Settings {
+            mode: Some(GameMode::Pve),
+            auto_scan,
+            ..Settings::default()
+        };
+        let screen = Box::new(FakeScreen(window.clone()));
+        (
+            Engine::new(settings, screen, crate::reader().unwrap()),
+            window,
+        )
+    }
+
+    fn shown_price(e: &Engine) -> Option<i64> {
+        match &e.content {
+            Content::Item(item) => item.flea.as_ref()?.last_low,
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn auto_scan_follows_the_window() {
+        let (mut e, window) = engine(true);
+        e.scan(false);
+        assert_eq!(e.content, Content::Hidden);
+        e.set_data(data(GameMode::Pve, 111));
+        e.scan(false);
+        assert_eq!(shown_price(&e), Some(111));
+
+        // Fermé à la main : ne revient pas tant que le titre est le même.
+        e.dismiss();
+        e.scan(false);
+        assert_eq!(e.content, Content::Hidden);
+
+        e.set_data(data(GameMode::Pve, 222));
+        e.scan(false);
+        assert_eq!(shown_price(&e), Some(222));
+        *window.borrow_mut() = false;
+        e.scan(false);
+        assert_eq!(e.content, Content::Hidden);
+    }
+
+    #[test]
+    fn manual_scan_expires() {
+        let (mut e, window) = engine(false);
+        e.scan(true);
+        assert_eq!(e.content, Content::Loading);
+        e.set_data(data(GameMode::Pve, 111));
+        e.scan(true);
+        assert_eq!(shown_price(&e), Some(111));
+        e.expire(Instant::now());
+        assert_eq!(shown_price(&e), Some(111));
+        e.expire(Instant::now() + MANUAL_DISPLAY);
+        assert_eq!(e.content, Content::Hidden);
+        *window.borrow_mut() = false;
+        e.scan(true);
+        assert_eq!(e.content, Content::NoWindow);
+    }
+
+    #[test]
+    fn modes_never_mix() {
+        let (mut e, _) = engine(true);
+        e.set_data(data(GameMode::Regular, 999));
+        assert!(e.data.is_none());
+        e.set_data(data(GameMode::Pve, 111));
+        e.scan(false);
+        let regular = Settings {
+            mode: Some(GameMode::Regular),
+            ..e.settings.clone()
+        };
+        e.configure(regular);
+        assert_eq!(e.content, Content::Hidden);
+        assert!(e.data.is_none());
+    }
+}

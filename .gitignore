@@ -1,5 +1,6 @@
 # Rust
 /target/
+/dist/
 
 # Captures de test : elles peuvent montrer des informations privées
 /captures/
