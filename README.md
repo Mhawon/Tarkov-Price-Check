@@ -1,47 +1,42 @@
-# Tarkov Price Check v1.0.0
+# Tarkov Price Check
 
-Tarkov Price Check is a lightweight and powerful tool designed to instantly retrieve item values in *Escape From Tarkov*. Unlike other tools (such as RAT Scanner) that rely on image recognition of item icons, this tool uses **OCR (Optical Character Recognition)** on the title of the item's inspection window.
+Outil Windows qui lit à l'écran le titre de la fenêtre d'inspection d'un objet
+d'*Escape from Tarkov* et affiche son prix (meilleur marchand et marché aux puces).
 
-## 📸 Overview
+![Overlay de la v1](docs/images/overlay.png)
 
-| Main Menu | In-Game Overlay | Settings & Calibration |
-|:---:|:---:|:---:|
-| ![Main](main.png) | ![Overlay](overlay.png) | ![Settings](settings.png) |
+## État : réécriture en Rust en cours
 
-## 🚀 Features
+**Il n'y a pas encore d'application utilisable sur cette branche.** La v1.0.0 (C#) ne peut
+plus afficher de prix : l'API GraphQL de tarkov.dev dont elle dépend est fermée.
 
-*   **Exceptional Speed**: Detection and price retrieval in less than a second.
-*   **OCR Approach**: Reads the item name directly from the inspection window (Magnifying glass). This avoids detection errors on item icons that look similar.
-*   **Auto-Scan**: An automatic mode that regularly scans your screen to detect when an inspection window is opened.
-*   **Multilingual**: Full support for French and English (both OCR and API data). **Note**: The language selected in the application settings must match your in-game language for the search to work correctly.
-*   **Discreet Overlay**: Displays the best trader price (with portrait) and Flea Market price directly on your screen.
-*   **Persistent**: Your settings (Hotkey, Language, Speed, Calibration) are automatically saved.
+- [x] Cœur : API JSON de tarkov.dev, cache disque, recherche de noms
+- [ ] OCR (PP-OCRv6 small)
+- [ ] Capture d'écran et détection de la fenêtre d'inspection
+- [ ] Interface : overlay, raccourci, auto-scan, réglages
+- [ ] Version Windows et CI
 
-## 🛠️ Calibration & Fine-Tuning
+## Organisation
 
-The software includes an advanced calibration system to adapt to all resolutions and graphical settings:
+| Dossier | Contenu |
+|---|---|
+| `crates/core` | Prix et recherche d'objets, sans dépendance à Windows |
+| `assets` | Icône, loupe de repérage, portraits des marchands |
+| `docs/images` | Captures de la v1 |
+| `legacy/csharp` | Ancienne version C#/WPF, gardée comme référence |
 
-1.  **Anchor**: The software looks for a small reference image (`anchor.png`) to locate the title. By default, this is the magnifying glass icon at the top-left of the inspection window.
-2.  **Threshold (Binarization)**: Adjusts the sensitivity to separate text from the dark/gray background.
-3.  **Scale Factor (Zoom)**: Improves OCR accuracy by virtually enlarging the reading area.
-4.  **Scan Width**: Defines the width of the reading area (useful for very long item names).
+## Développement
 
-## ⌨️ Usage
+```sh
+cargo test                       # tests hors ligne
+cargo test -- --ignored          # test avec la vraie API
+cargo run --release -p tpc-core --example robustness -- /tmp/tpc-cache
+```
 
-*   **Manual Scan**: Press your hotkey (default is **F2**) when an item's inspection window is open.
-*   **Auto-Scan**: Activate the "AUTO-SCAN" toggle button to let the tool work in the background while you play.
-*   **Settings**: Click the gear icon to change the language, hotkey, or fine-tune the OCR settings.
+## Avertissement
 
-## 📥 Installation
+L'outil se limite à lire l'écran : il n'accède pas à la mémoire du jeu, n'injecte rien et ne
+simule aucune touche. Battlestate Games ne l'a pas pour autant autorisé : son usage reste à
+vos risques.
 
-1.  Download the latest version.
-2.  Ensure the `tessdata` folder and `images` folder are present next to the executable `Tarkov Price Check.exe`.
-3.  Launch the application.
-4.  **Important**: If the OCR doesn't detect anything, verify that your `anchor.png` matches the visual element in your game (crop a small screenshot of the magnifying glass if necessary).
-5.  **Important**: Ensure that the language set in the application's settings is the same as the one you use in *Escape From Tarkov*.
-
-## ⚖️ Legal Note
-This tool is an external visual aid utility. It does not inject code into the game or modify any *Escape From Tarkov* files. However, as with any third-party tool, use it at your own risk.
-
----
-*Price data provided by tarkov.dev*
+Prix fournis par [tarkov.dev](https://tarkov.dev). Licence MIT.
