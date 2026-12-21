@@ -1,0 +1,16 @@
+[package]
+name = "tpc-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Repérage de la fenêtre d'inspection et lecture de son titre"
+
+[dependencies]
+rten = "0.28"
+rten-tensor = "0.28"
+thiserror = "2"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+tpc-core = { path = "../core" }
+tempfile = "3"
