@@ -3309,7 +3309,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tpc-app"
-version = "2.0.0-alpha.1"
+version = "2.1.0"
 dependencies = [
  "eframe",
  "global-hotkey",
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "tpc-core"
-version = "2.0.0-alpha.1"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3337,7 +3337,7 @@ dependencies = [
 
 [[package]]
 name = "tpc-vision"
-version = "2.0.0-alpha.1"
+version = "2.1.0"
 dependencies = [
  "image",
  "rten",

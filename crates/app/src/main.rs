@@ -16,6 +16,9 @@ use tpc_vision::{OcrError, Reader};
 use engine::{Engine, SharedView};
 use settings::Settings;
 
+/// Icônes d'objets intégrées à l'exécutable ; vide hors des versions publiées (voir `build.rs`).
+static ICON_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icons.pack"));
+
 /// Modèle OCR intégré à l'exécutable.
 fn reader() -> Result<Reader, OcrError> {
     Reader::new(
@@ -63,8 +66,11 @@ fn main() -> eframe::Result {
             let ctx = cc.egui_ctx.clone();
             let (thread_view, thread_sender) = (view.clone(), sender.clone());
             let (thread_settings, cache) = (settings.clone(), dir.join("cache"));
+            let icon_dir = cache.join("icons");
             std::thread::spawn(move || {
-                let engine = Engine::new(thread_settings, capture::open(), reader);
+                let pack = tpc_core::IconPack::new(ICON_PACK);
+                let engine = Engine::new(thread_settings, capture::open(), reader)
+                    .with_icons(pack, Some(icon_dir));
                 engine::run(engine, receiver, thread_sender, cache, thread_view, || {
                     ctx.request_repaint_of(overlay::id());
                     ctx.request_repaint_of(egui::ViewportId::ROOT);

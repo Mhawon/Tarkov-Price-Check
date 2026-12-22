@@ -1,12 +1,15 @@
 //! Fil de travail : capture, détection, OCR, recherche. L'interface ne fait qu'afficher `View`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use eframe::egui::ColorImage;
 use tpc_core::{
-    Catalog, Client, GameMode, Item, Lang, Loaded, MatchOutcome, Matcher, Store, load, load_cached,
+    Catalog, Client, GameMode, IconPack, Item, Lang, Loaded, MatchOutcome, Matcher, PriceRange,
+    Store, history, load, load_cached,
 };
 use tpc_vision::{Frame, Reader, TitleImage, find_title_bars};
 
@@ -18,6 +21,10 @@ const RETRY: Duration = Duration::from_secs(60);
 /// Durée d'affichage après un scan manuel, quand l'auto-scan est coupé.
 const MANUAL_DISPLAY: Duration = Duration::from_secs(12);
 const MESSAGE_DISPLAY: Duration = Duration::from_secs(3);
+/// Durée de validité d'un historique de prix (un relevé toutes les deux heures environ).
+const HISTORY_TTL: Duration = Duration::from_secs(30 * 60);
+const HISTORY_RETRY: Duration = Duration::from_secs(2 * 60);
+const ASSETS: &str = "https://assets.tarkov.dev/";
 
 pub enum Command {
     Scan,
@@ -27,6 +34,26 @@ pub enum Command {
     Configure(Box<Settings>),
     Data(Box<Data>),
     DataError(GameMode, Lang, String),
+    /// Icône téléchargée (`None` en cas d'échec).
+    Icon(String, Option<Vec<u8>>),
+    History(GameMode, String, Option<Vec<PriceRange>>),
+}
+
+/// Moment de la demande ou de la réponse, et min/max reçus (`None` : en attente ou échec).
+type HistoryEntry = (Instant, Option<Vec<PriceRange>>);
+
+/// Téléchargement à lancer par la boucle, hors du fil de travail.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    Icon {
+        id: String,
+        path: String,
+    },
+    History {
+        mode: GameMode,
+        id: String,
+        current: Option<i64>,
+    },
 }
 
 /// Catalogue prêt à l'emploi.
@@ -77,6 +104,10 @@ pub struct View {
     pub content: Content,
     pub mode: Option<GameMode>,
     pub pinned: bool,
+    /// Icônes des objets affichés.
+    pub icons: HashMap<String, Arc<ColorImage>>,
+    /// Min et max du marché pour l'objet affiché, une fois l'historique reçu.
+    pub ranges: Vec<PriceRange>,
     pub data: Option<DataInfo>,
     pub error: Option<String>,
 }
@@ -100,6 +131,13 @@ pub struct Engine {
     hide_at: Option<Instant>,
     pinned: bool,
     error: Option<String>,
+    pack: IconPack<'static>,
+    /// Dossier où garder les icônes absentes du pack.
+    icon_dir: Option<PathBuf>,
+    /// `None` : en cours de téléchargement ou introuvable.
+    icons: HashMap<String, Option<Arc<ColorImage>>>,
+    history: HashMap<(GameMode, String), HistoryEntry>,
+    requests: Vec<Request>,
 }
 
 impl Engine {
@@ -114,14 +152,118 @@ impl Engine {
             hide_at: None,
             pinned: false,
             error: None,
+            pack: IconPack::default(),
+            icon_dir: None,
+            icons: HashMap::new(),
+            history: HashMap::new(),
+            requests: Vec::new(),
         }
     }
 
+    pub fn with_icons(mut self, pack: IconPack<'static>, dir: Option<PathBuf>) -> Self {
+        self.pack = pack;
+        self.icon_dir = dir;
+        self
+    }
+
+    fn shown(&self) -> Vec<&Item> {
+        match &self.content {
+            Content::Item(item) => vec![item],
+            Content::Choices(items) => items.iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Prépare l'icône et l'historique des objets qui viennent d'être affichés.
+    fn prepare(&mut self) {
+        let shown: Vec<Item> = self.shown().into_iter().cloned().collect();
+        for item in &shown {
+            if self.icons.contains_key(&item.id) {
+                continue;
+            }
+            let image = self.local_icon(&item.id);
+            if image.is_none()
+                && let Some(path) = item
+                    .icon_link
+                    .as_deref()
+                    .and_then(|l| l.strip_prefix(ASSETS))
+            {
+                self.requests.push(Request::Icon {
+                    id: item.id.clone(),
+                    path: path.to_owned(),
+                });
+            }
+            self.icons.insert(item.id.clone(), image);
+        }
+        if let ([item], Some(mode)) = (shown.as_slice(), self.settings.mode) {
+            let key = (mode, item.id.clone());
+            let fresh = self.history.get(&key).is_some_and(|(at, ranges)| {
+                let ttl = if ranges.is_some() {
+                    HISTORY_TTL
+                } else {
+                    HISTORY_RETRY
+                };
+                at.elapsed() < ttl
+            });
+            if !fresh && item.flea.is_some() {
+                // Marqué tout de suite pour ne pas relancer la même requête à chaque scan.
+                self.history.insert(key, (Instant::now(), None));
+                self.requests.push(Request::History {
+                    mode,
+                    id: item.id.clone(),
+                    current: item.flea.as_ref().and_then(|f| f.last_low),
+                });
+            }
+        }
+    }
+
+    fn local_icon(&self, id: &str) -> Option<Arc<ColorImage>> {
+        if let Some(image) = self.pack.get(id).and_then(decode) {
+            return Some(image);
+        }
+        let file = self.icon_dir.as_ref()?.join(format!("{id}.webp"));
+        decode(&std::fs::read(file).ok()?)
+    }
+
+    pub fn set_icon(&mut self, id: String, bytes: Option<Vec<u8>>) {
+        let image = bytes.as_deref().and_then(decode);
+        if let (Some(bytes), Some(_), Some(dir)) = (&bytes, &image, &self.icon_dir)
+            && id.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join(format!("{id}.webp")), bytes);
+        }
+        self.icons.insert(id, image);
+    }
+
+    pub fn set_history(&mut self, mode: GameMode, id: String, ranges: Option<Vec<PriceRange>>) {
+        self.history.insert((mode, id), (Instant::now(), ranges));
+    }
+
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
+    }
+
     pub fn view(&self) -> View {
+        let icons = self
+            .shown()
+            .iter()
+            .filter_map(|i| Some((i.id.clone(), self.icons.get(&i.id)?.clone()?)))
+            .collect();
+        let ranges = match (&self.content, self.settings.mode) {
+            (Content::Item(item), Some(mode)) => self
+                .history
+                .get(&(mode, item.id.clone()))
+                .and_then(|(_, r)| r.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         View {
             content: self.content.clone(),
             mode: self.settings.mode,
             pinned: self.pinned,
+            icons,
+            ranges,
             data: self.data.as_ref().map(|d| DataInfo {
                 items: d.catalog().items.len(),
                 stale: d.loaded.stale,
@@ -189,6 +331,7 @@ impl Engine {
         self.hide_at = (!self.pinned)
             .then(|| duration.map(|d| Instant::now() + d))
             .flatten();
+        self.prepare();
     }
 
     /// Fenêtre fermée ou titre illisible : cache l'overlay, sauf s'il est épinglé.
@@ -325,6 +468,8 @@ pub fn run(
                 }
                 engine.set_data(*data);
             }
+            Ok(Command::Icon(id, bytes)) => engine.set_icon(id, bytes),
+            Ok(Command::History(mode, id, ranges)) => engine.set_history(mode, id, ranges),
             Ok(Command::DataError(mode, lang, error)) => {
                 if (Some(mode), lang) == (engine.settings.mode, engine.settings.lang) {
                     engine.error = Some(error);
@@ -340,12 +485,18 @@ pub fn run(
             Err(RecvTimeoutError::Disconnected) => return,
         }
         engine.expire(Instant::now());
+        for request in engine.take_requests() {
+            spawn_request(request, sender.clone());
+        }
 
         let view = engine.view();
         let mut current = shared.lock();
         let changed = current.content != view.content
             || current.mode != view.mode
             || current.pinned != view.pinned
+            || current.ranges != view.ranges
+            || current.icons.len() != view.icons.len()
+            || view.icons.keys().any(|id| !current.icons.contains_key(id))
             || current.error != view.error
             || current.data.as_ref().map(|d| d.fetched_at)
                 != view.data.as_ref().map(|d| d.fetched_at);
@@ -355,6 +506,41 @@ pub fn run(
             on_change();
         }
     }
+}
+
+fn decode(bytes: &[u8]) -> Option<Arc<ColorImage>> {
+    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Some(Arc::new(ColorImage::from_rgba_unmultiplied(size, &image)))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Icône ou historique, téléchargés dans un fil à part pour ne pas retarder les scans.
+fn spawn_request(request: Request, sender: Sender<Command>) {
+    std::thread::spawn(move || {
+        let command = match request {
+            Request::Icon { id, path } => {
+                let client = Client::with_base_url(ASSETS.trim_end_matches('/'));
+                let bytes = match tpc_core::Fetcher::fetch(&client, &path, None) {
+                    Ok(tpc_core::Fetched::Body { bytes, .. }) => Some(bytes),
+                    _ => None,
+                };
+                Command::Icon(id, bytes)
+            }
+            Request::History { mode, id, current } => {
+                let ranges = history::fetch(&Client::default(), mode, &id)
+                    .ok()
+                    .map(|points| history::ranges(&points, now_ms(), current));
+                Command::History(mode, id, ranges)
+            }
+        };
+        let _ = sender.send(command);
+    });
 }
 
 /// Charge les prix hors du fil de travail : d'abord le cache, puis l'API.
@@ -544,6 +730,44 @@ mod tests {
         e.pin(true);
         e.expire(Instant::now() + MANUAL_DISPLAY);
         assert_eq!(shown_price(&e), Some(111));
+    }
+
+    #[test]
+    fn icon_and_history_are_requested_once() {
+        let (mut e, _) = engine(true);
+        let mut d = data(GameMode::Pve, 111);
+        let id = d.loaded.catalog.items[0].id.clone();
+        d.loaded.catalog.items[0].icon_link = Some(format!("{ASSETS}{id}-icon.webp"));
+        e.set_data(d);
+        e.scan(false);
+        let requests = e.take_requests();
+        assert_eq!(
+            requests,
+            vec![
+                Request::Icon {
+                    id: id.clone(),
+                    path: format!("{id}-icon.webp")
+                },
+                Request::History {
+                    mode: GameMode::Pve,
+                    id: id.clone(),
+                    current: Some(111),
+                },
+            ]
+        );
+        e.scan(true);
+        assert!(e.take_requests().is_empty());
+
+        let range = PriceRange {
+            hours: 24,
+            min: 1,
+            max: 2,
+        };
+        e.set_history(GameMode::Pve, id.clone(), Some(vec![range]));
+        assert_eq!(e.view().ranges, vec![range]);
+        // Le PvP n'affiche jamais l'historique PvE.
+        e.settings.mode = Some(GameMode::Regular);
+        assert!(e.view().ranges.is_empty());
     }
 
     #[test]

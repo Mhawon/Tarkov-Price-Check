@@ -8,7 +8,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, TextureHandle,
     Vec2, ViewportCommand, ViewportId,
 };
-use tpc_core::{GameMode, Item, Lang};
+use tpc_core::{GameMode, Item, Lang, PriceRange};
 
 use crate::engine::{Command, Content, SharedView};
 use crate::text::{currency, number, tr, trader_name};
@@ -28,6 +28,8 @@ pub struct Overlay {
     pub view: SharedView,
     pub commands: Sender<Command>,
     pub portraits: Arc<HashMap<&'static str, TextureHandle>>,
+    /// Icônes d'objets déjà envoyées à la carte graphique.
+    pub icons: Arc<Mutex<HashMap<String, TextureHandle>>>,
     /// Dernière position connue, à enregistrer.
     pub position: Arc<Mutex<Option<[f32; 2]>>>,
 }
@@ -61,9 +63,11 @@ impl Overlay {
     }
 
     fn ui(&self, ui: &mut egui::Ui, locked: bool, lang: Lang) {
-        let (content, mode, pinned) = {
+        let (content, mode, pinned, ranges) = {
             let view = self.view.lock();
-            (view.content.clone(), view.mode, view.pinned)
+            self.load_icons(ui.ctx(), &view.icons);
+            let ranges = view.ranges.clone();
+            (view.content.clone(), view.mode, view.pinned, ranges)
         };
         ui.ctx()
             .send_viewport_cmd_if_changed("passthrough", locked, |v| {
@@ -95,6 +99,9 @@ impl Overlay {
             .show(&mut child, |ui| {
                 ui.set_width(WIDTH - 22.0);
                 self.card(ui, &content, mode, pinned, locked, lang);
+                if let Content::Item(item) = &content {
+                    self.item(ui, item, &ranges, lang);
+                }
             });
         let size = card.response.rect.size().ceil();
         ui.ctx()
@@ -159,26 +166,52 @@ impl Overlay {
                 ui.label(RichText::new(mode_name(mode)).small().color(GREY));
             }
             ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
+                if let Content::Item(item) = content {
+                    self.icon(ui, &item.id, 30.0);
+                }
                 ui.add(
                     egui::Label::new(RichText::new(title).strong().color(Color32::WHITE)).wrap(),
                 );
             });
         });
 
-        match content {
-            Content::Item(item) => self.item(ui, item, lang),
-            Content::Choices(items) => {
-                for item in items {
-                    ui.add_space(3.0);
-                    let same_name = items.iter().filter(|i| i.name == item.name).count() > 1;
-                    choice(ui, item, same_name, lang);
-                }
+        if let Content::Choices(items) = content {
+            for item in items {
+                ui.add_space(3.0);
+                let same_name = items.iter().filter(|i| i.name == item.name).count() > 1;
+                ui.horizontal(|ui| {
+                    self.icon(ui, &item.id, 30.0);
+                    ui.vertical(|ui| choice(ui, item, same_name, lang));
+                });
             }
-            _ => {}
         }
     }
 
-    fn item(&self, ui: &mut egui::Ui, item: &Item, lang: Lang) {
+    /// Crée les textures des nouvelles icônes ; les anciennes restent pour les prochains objets.
+    fn load_icons(&self, ctx: &egui::Context, icons: &HashMap<String, Arc<egui::ColorImage>>) {
+        let mut textures = self.icons.lock().unwrap_or_else(PoisonError::into_inner);
+        for (id, image) in icons {
+            if !textures.contains_key(id) {
+                let texture = ctx.load_texture(id, Arc::clone(image), egui::TextureOptions::LINEAR);
+                textures.insert(id.clone(), texture);
+            }
+        }
+    }
+
+    /// Icône de l'objet, ou une case vide de même taille tant qu'elle n'est pas arrivée.
+    fn icon(&self, ui: &mut egui::Ui, id: &str, size: f32) {
+        let textures = self.icons.lock().unwrap_or_else(PoisonError::into_inner);
+        match textures.get(id) {
+            Some(texture) => {
+                ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
+            }
+            None => {
+                ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+            }
+        }
+    }
+
+    fn item(&self, ui: &mut egui::Ui, item: &Item, ranges: &[PriceRange], lang: Lang) {
         ui.add_space(4.0);
         ui.columns(2, |columns| {
             let trader = item.best_trader.as_ref();
@@ -228,6 +261,10 @@ impl Overlay {
             ui.add_space(3.0);
             ui.label(RichText::new(details.join("   ·   ")).small().color(GREY));
         }
+        if !ranges.is_empty() {
+            ui.add_space(3.0);
+            price_ranges(ui, ranges, lang);
+        }
     }
 
     fn price(
@@ -250,6 +287,31 @@ impl Overlay {
             });
         });
     }
+}
+
+/// Min et max du marché sur 24, 48 et 72 h.
+fn price_ranges(ui: &mut egui::Ui, ranges: &[PriceRange], lang: Lang) {
+    let small = |text: String, color| RichText::new(text).small().color(color);
+    egui::Grid::new("ranges")
+        .num_columns(ranges.len() + 1)
+        .spacing([14.0, 1.0])
+        .show(ui, |ui| {
+            ui.label(small(tr(lang, "Marché", "Flea").to_owned(), GREY));
+            for range in ranges {
+                ui.label(small(format!("{} h", range.hours), GREY));
+            }
+            ui.end_row();
+            ui.label(small("min".to_owned(), GREY));
+            for range in ranges {
+                ui.label(small(format!("{} ₽", number(range.min)), YELLOW));
+            }
+            ui.end_row();
+            ui.label(small("max".to_owned(), GREY));
+            for range in ranges {
+                ui.label(small(format!("{} ₽", number(range.max)), YELLOW));
+            }
+            ui.end_row();
+        });
 }
 
 /// Punaise dessinée à la main : la police n'a pas de symbole adapté.

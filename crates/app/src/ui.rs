@@ -122,6 +122,7 @@ impl App {
                 view: view.clone(),
                 commands: commands.clone(),
                 portraits: Arc::new(portraits),
+                icons: Arc::default(),
                 position: Arc::new(Mutex::new(None)),
             },
             overlay_start: settings.overlay_position,

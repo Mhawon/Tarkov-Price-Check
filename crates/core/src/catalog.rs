@@ -36,6 +36,8 @@ pub struct Item {
     pub best_trader: Option<TraderPrice>,
     pub slots: u32,
     pub updated: Option<String>,
+    /// Icône 64×64 sur assets.tarkov.dev.
+    pub icon_link: Option<String>,
 }
 
 impl Item {
@@ -79,6 +81,7 @@ struct RawItem {
     width: Option<u32>,
     height: Option<u32>,
     updated: Option<String>,
+    icon_link: Option<String>,
     sell_to_trader: Option<Vec<RawSell>>,
 }
 
@@ -164,6 +167,7 @@ fn build_item(
             .max_by_key(|t| t.price_rub),
         slots: raw.width.unwrap_or(1).max(1) * raw.height.unwrap_or(1).max(1),
         updated: raw.updated,
+        icon_link: raw.icon_link,
         id: raw.id,
         normalized_name: raw.normalized_name,
     }

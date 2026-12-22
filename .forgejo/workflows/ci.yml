@@ -53,8 +53,13 @@ jobs:
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
             --default-toolchain stable --target x86_64-pc-windows-gnu
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # Toutes les icônes d'objets (~16 Mo, plusieurs minutes), intégrées au .exe.
+      - name: Pack d'icônes
+        run: cargo run --locked --release -p tpc-core --example icon_pack -- "$PWD/target/icons.pack"
       - name: Compiler
-        run: cargo build --locked --release -p tpc-app --target x86_64-pc-windows-gnu
+        run: |
+          export TPC_ICON_PACK="$PWD/target/icons.pack"
+          cargo build --locked --release -p tpc-app --target x86_64-pc-windows-gnu
       - name: Publier la release
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}

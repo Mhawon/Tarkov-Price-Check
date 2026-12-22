@@ -18,6 +18,10 @@ fermée. Le code C# reste consultable dans l'historique git (tag `v1.0.0`).
 3. Mettre Tarkov en plein écran fenêtré, puis inspecter un objet : les prix s'affichent seuls.
    `F2` relance une lecture à la demande.
 
+L'overlay montre l'icône de l'objet, le meilleur marchand, le prix du marché et son minimum et
+maximum sur 24, 48 et 72 h. La punaise le garde affiché après la fermeture de la fenêtre
+d'inspection ; le ✕ le ferme.
+
 Réglages et cache : `%LOCALAPPDATA%\TarkovPriceCheck`.
 
 ## Organisation
@@ -41,6 +45,8 @@ cargo build --release -p tpc-app --target x86_64-pc-windows-gnu   # .exe depuis 
 
 La CI (`.forgejo/workflows/ci.yml`) vérifie format, clippy et tests à chaque push. Pousser un tag
 `v*` compile le `.exe` et le joint à une release (pré-release si le tag contient un tiret).
+Pour ce `.exe`, la CI télécharge toutes les icônes d'objets et les intègre (`TPC_ICON_PACK`) ;
+sans pack, l'appli les télécharge à la demande.
 
 ## Avertissement
 
