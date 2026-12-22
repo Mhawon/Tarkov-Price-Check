@@ -38,6 +38,7 @@ impl Overlay {
             .with_title("Tarkov Price Check - overlay")
             .with_position(start)
             .with_inner_size([1.0, 1.0])
+            .with_visible(false)
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
@@ -49,22 +50,30 @@ impl Overlay {
         ctx.show_viewport_deferred(id(), builder, move |ui, _| this.ui(ui, locked, lang));
     }
 
+    /// Réaffiche l'overlay quand il y a un prix à montrer. Appelée par la fenêtre principale,
+    /// dont la logique tourne même réduite : une fenêtre masquée ne lance plus son propre code.
+    pub fn reveal(&self, ctx: &egui::Context) {
+        let hidden = self.view.lock().content == Content::Hidden;
+        if !hidden && ctx.changed("visible", true) {
+            ctx.send_viewport_cmd_to(id(), ViewportCommand::Visible(true));
+            ctx.request_repaint_of(id());
+        }
+    }
+
     fn ui(&self, ui: &mut egui::Ui, locked: bool, lang: Lang) {
-        let (content, mode) = {
+        let (content, mode, pinned) = {
             let view = self.view.lock();
-            (view.content.clone(), view.mode)
+            (view.content.clone(), view.mode, view.pinned)
         };
         ui.ctx()
             .send_viewport_cmd_if_changed("passthrough", locked, |v| {
                 ViewportCommand::MousePassthrough(v)
             });
         if content == Content::Hidden {
-            // Réduite à un point plutôt que masquée : une fenêtre masquée n'est plus redessinée.
-            ui.ctx().send_viewport_cmd_if_changed(
-                "size",
-                Vec2::splat(1.0),
-                ViewportCommand::InnerSize,
-            );
+            // Masquée par elle-même, après une image vide : réaffichée, elle ne montrera pas
+            // l'ancien prix. Une fenêtre minuscule mais visible garde l'ombre de Windows.
+            ui.ctx()
+                .send_viewport_cmd_if_changed("visible", false, ViewportCommand::Visible);
             return;
         }
 
@@ -85,7 +94,7 @@ impl Overlay {
             .inner_margin(Margin::symmetric(10, 7))
             .show(&mut child, |ui| {
                 ui.set_width(WIDTH - 22.0);
-                self.card(ui, &content, mode, locked, lang);
+                self.card(ui, &content, mode, pinned, locked, lang);
             });
         let size = card.response.rect.size().ceil();
         ui.ctx()
@@ -102,6 +111,7 @@ impl Overlay {
         ui: &mut egui::Ui,
         content: &Content,
         mode: Option<GameMode>,
+        pinned: bool,
         locked: bool,
         lang: Lang,
     ) {
@@ -129,6 +139,21 @@ impl Overlay {
                     .clicked()
             {
                 let _ = self.commands.send(Command::Dismiss);
+            }
+            let prices = matches!(content, Content::Item(_) | Content::Choices(_));
+            if !locked && prices {
+                let hint = if pinned {
+                    tr(lang, "Ne plus épingler", "Unpin")
+                } else {
+                    tr(
+                        lang,
+                        "Épingler : garder le prix affiché",
+                        "Pin: keep the price shown",
+                    )
+                };
+                if pin_button(ui, pinned).on_hover_text(hint).clicked() {
+                    let _ = self.commands.send(Command::Pin(!pinned));
+                }
             }
             if let Some(mode) = mode {
                 ui.label(RichText::new(mode_name(mode)).small().color(GREY));
@@ -227,6 +252,25 @@ impl Overlay {
     }
 }
 
+/// Punaise dessinée à la main : la police n'a pas de symbole adapté.
+fn pin_button(ui: &mut egui::Ui, pinned: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    let color = if pinned {
+        YELLOW
+    } else if response.hovered() {
+        Color32::LIGHT_GRAY
+    } else {
+        GREY
+    };
+    let painter = ui.painter();
+    let c = rect.center();
+    painter.circle_filled(c + Vec2::new(0.0, -3.0), 3.5, color);
+    let stroke = Stroke::new(1.5, color);
+    painter.line_segment([c + Vec2::new(-5.0, 1.0), c + Vec2::new(5.0, 1.0)], stroke);
+    painter.line_segment([c + Vec2::new(0.0, 1.0), c + Vec2::new(0.0, 7.0)], stroke);
+    response
+}
+
 fn choice(ui: &mut egui::Ui, item: &Item, same_name: bool, lang: Lang) {
     let name = if same_name {
         format!("{} ({})", item.name, item.normalized_name.replace('-', " "))
@@ -263,6 +307,13 @@ pub fn mode_name(mode: GameMode) -> &'static str {
 
 /// Évite de renvoyer la même commande à chaque image, ce qui bouclerait sans fin.
 trait SendIfChanged {
+    /// Vrai si `value` diffère de la dernière valeur retenue pour `key`, qu'elle remplace.
+    fn changed<T: Clone + PartialEq + Send + Sync + 'static>(
+        &self,
+        key: &'static str,
+        value: T,
+    ) -> bool;
+
     fn send_viewport_cmd_if_changed<T: Clone + PartialEq + Send + Sync + 'static>(
         &self,
         key: &'static str,
@@ -278,10 +329,21 @@ impl SendIfChanged for egui::Context {
         value: T,
         command: impl FnOnce(T) -> ViewportCommand,
     ) {
-        let id = egui::Id::unique(("overlay", key));
-        if self.data(|d| d.get_temp::<T>(id)).as_ref() != Some(&value) {
-            self.data_mut(|d| d.insert_temp(id, value.clone()));
+        if self.changed(key, value.clone()) {
             self.send_viewport_cmd(command(value));
         }
+    }
+
+    fn changed<T: Clone + PartialEq + Send + Sync + 'static>(
+        &self,
+        key: &'static str,
+        value: T,
+    ) -> bool {
+        let id = egui::Id::unique(("overlay", key));
+        let changed = self.data(|d| d.get_temp::<T>(id)).as_ref() != Some(&value);
+        if changed {
+            self.data_mut(|d| d.insert_temp(id, value));
+        }
+        changed
     }
 }

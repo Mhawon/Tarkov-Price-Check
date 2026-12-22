@@ -36,7 +36,8 @@ Chaîne visée : capture → `find_title_bars` → `Reader::read` → `Matcher::
 
 - **Application** : `engine.rs` fait tout le travail dans un fil séparé et publie une `View` ; `ui.rs` et `overlay.rs` ne font qu'afficher et envoyer des `Command`. Changer de mode ou de langue vide les données aussitôt, pour ne jamais montrer un prix de l'autre mode.
 - **PvP/PvE** : 71 % des prix du marché diffèrent de plus de 20 %. Le mode n'a donc pas de valeur par défaut et s'affiche sur l'overlay.
-- **Overlay** : quand il n'y a rien à montrer, sa fenêtre est réduite à 1 pixel au lieu d'être masquée, car une fenêtre masquée n'est plus redessinée.
+- **Overlay** : quand il n'y a rien à montrer, il se masque lui-même (une fenêtre de 1 pixel garde l'ombre de Windows, une fenêtre hors écran n'est plus redessinée). Une fenêtre masquée ne lance plus son code : c'est `App::logic` de la fenêtre principale, exécuté même quand elle est réduite, qui la réaffiche (`Overlay::reveal`).
+- **Épingle** : garde le dernier prix affiché quand la fenêtre d'inspection se ferme ; un nouvel objet le remplace, les messages non. Le ✕ retire l'épingle.
 
 ## Décisions
 

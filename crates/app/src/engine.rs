@@ -22,6 +22,8 @@ const MESSAGE_DISPLAY: Duration = Duration::from_secs(3);
 pub enum Command {
     Scan,
     Dismiss,
+    /// Garde l'objet affiché même quand sa fenêtre se ferme.
+    Pin(bool),
     Configure(Box<Settings>),
     Data(Box<Data>),
     DataError(GameMode, Lang, String),
@@ -74,6 +76,7 @@ pub struct DataInfo {
 pub struct View {
     pub content: Content,
     pub mode: Option<GameMode>,
+    pub pinned: bool,
     pub data: Option<DataInfo>,
     pub error: Option<String>,
 }
@@ -95,6 +98,7 @@ pub struct Engine {
     titles: Vec<TitleImage>,
     content: Content,
     hide_at: Option<Instant>,
+    pinned: bool,
     error: Option<String>,
 }
 
@@ -108,6 +112,7 @@ impl Engine {
             titles: Vec::new(),
             content: Content::Hidden,
             hide_at: None,
+            pinned: false,
             error: None,
         }
     }
@@ -116,6 +121,7 @@ impl Engine {
         View {
             content: self.content.clone(),
             mode: self.settings.mode,
+            pinned: self.pinned,
             data: self.data.as_ref().map(|d| DataInfo {
                 items: d.catalog().items.len(),
                 stale: d.loaded.stale,
@@ -150,6 +156,15 @@ impl Engine {
     pub fn dismiss(&mut self) {
         self.content = Content::Hidden;
         self.hide_at = None;
+        self.pinned = false;
+    }
+
+    /// N'épingle que des prix : un message n'a pas à rester.
+    pub fn pin(&mut self, pinned: bool) {
+        self.pinned = pinned && matches!(self.content, Content::Item(_) | Content::Choices(_));
+        if self.pinned {
+            self.hide_at = None;
+        }
     }
 
     fn hide(&mut self) {
@@ -165,8 +180,22 @@ impl Engine {
     }
 
     fn show(&mut self, content: Content, duration: Option<Duration>) {
+        let message = !matches!(content, Content::Item(_) | Content::Choices(_));
+        if self.pinned && message {
+            // Épinglé : un message ne remplace pas le prix.
+            return;
+        }
         self.content = content;
-        self.hide_at = duration.map(|d| Instant::now() + d);
+        self.hide_at = (!self.pinned)
+            .then(|| duration.map(|d| Instant::now() + d))
+            .flatten();
+    }
+
+    /// Fenêtre fermée ou titre illisible : cache l'overlay, sauf s'il est épinglé.
+    fn lost(&mut self) {
+        if !self.pinned {
+            self.dismiss();
+        }
     }
 
     pub fn scan(&mut self, manual: bool) {
@@ -201,7 +230,7 @@ impl Engine {
             if manual {
                 self.show(Content::NoWindow, Some(MESSAGE_DISPLAY));
             } else if self.hide_at.is_none() {
-                self.dismiss();
+                self.lost();
             }
             return Ok(());
         }
@@ -228,7 +257,7 @@ impl Engine {
                 Content::Unknown(first_text.unwrap_or_default()),
                 Some(MESSAGE_DISPLAY),
             ),
-            None => self.dismiss(),
+            None => self.lost(),
         }
         Ok(())
     }
@@ -282,6 +311,7 @@ pub fn run(
         match commands.recv_timeout(wait) {
             Ok(Command::Scan) => engine.scan(true),
             Ok(Command::Dismiss) => engine.dismiss(),
+            Ok(Command::Pin(pinned)) => engine.pin(pinned),
             Ok(Command::Configure(settings)) => {
                 let before = (engine.settings.mode, engine.settings.lang);
                 engine.configure(*settings);
@@ -315,6 +345,7 @@ pub fn run(
         let mut current = shared.lock();
         let changed = current.content != view.content
             || current.mode != view.mode
+            || current.pinned != view.pinned
             || current.error != view.error
             || current.data.as_ref().map(|d| d.fetched_at)
                 != view.data.as_ref().map(|d| d.fetched_at);
@@ -478,6 +509,41 @@ mod tests {
         *window.borrow_mut() = false;
         e.scan(true);
         assert_eq!(e.content, Content::NoWindow);
+    }
+
+    #[test]
+    fn pinned_item_stays() {
+        let (mut e, window) = engine(true);
+        e.set_data(data(GameMode::Pve, 111));
+        e.pin(true);
+        assert!(!e.pinned, "rien à épingler");
+        e.scan(false);
+        e.pin(true);
+        *window.borrow_mut() = false;
+        e.scan(false);
+        e.scan(true);
+        assert_eq!(shown_price(&e), Some(111));
+
+        // Un nouvel objet remplace l'ancien, toujours épinglé.
+        *window.borrow_mut() = true;
+        e.set_data(data(GameMode::Pve, 222));
+        e.scan(false);
+        assert_eq!(shown_price(&e), Some(222));
+        assert!(e.pinned);
+
+        e.dismiss();
+        assert_eq!(e.content, Content::Hidden);
+        assert!(!e.pinned);
+    }
+
+    #[test]
+    fn pinned_manual_scan_does_not_expire() {
+        let (mut e, _) = engine(false);
+        e.set_data(data(GameMode::Pve, 111));
+        e.scan(true);
+        e.pin(true);
+        e.expire(Instant::now() + MANUAL_DISPLAY);
+        assert_eq!(shown_price(&e), Some(111));
     }
 
     #[test]
