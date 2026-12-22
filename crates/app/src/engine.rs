@@ -582,10 +582,11 @@ mod tests {
         let (w, h) = (1300, 400);
         let mut image = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 255]));
         if window {
-            let source =
-                image::load_from_memory(include_bytes!("../../vision/tests/fixtures/v1-overlay.png"))
-                    .unwrap()
-                    .to_rgba8();
+            let source = image::load_from_memory(include_bytes!(
+                "../../vision/tests/fixtures/v1-overlay.png"
+            ))
+            .unwrap()
+            .to_rgba8();
             for (x, y) in (0..1060).flat_map(|x| (0..27).map(move |y| (x, y))) {
                 image.put_pixel(100 + x, 60 + y, image::Rgba([25, 27, 27, 255]));
             }
