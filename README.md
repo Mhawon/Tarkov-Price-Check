@@ -5,16 +5,11 @@ d'*Escape from Tarkov* et affiche son prix (meilleur marchand et marché aux puc
 
 ![Overlay de la v1](docs/images/overlay.png)
 
-## État : réécriture en Rust en cours
+## Version 2 (Rust)
 
-La version Rust est une **alpha, pas encore validée en jeu**. La v1.0.0 (C#) ne peut plus afficher
-de prix : l'API GraphQL de tarkov.dev dont elle dépend est fermée.
-
-- [x] Cœur : API JSON de tarkov.dev, cache disque, recherche de noms
-- [x] Détection de la fenêtre d'inspection et OCR (PP-OCRv6 small)
-- [x] Application : overlay, raccourci, auto-scan, prix PvP et PvE
-- [ ] Validation en jeu
-- [ ] CI et suppression de l'ancienne version
+La v2 est une réécriture complète en Rust, testée en jeu sous Windows. Elle remplace la v1.0.0
+(C#/WPF), qui ne peut plus afficher de prix : l'API GraphQL de tarkov.dev dont elle dépendait est
+fermée. Le code C# reste consultable dans l'historique git (tag `v1.0.0`).
 
 ## Utilisation
 
@@ -34,7 +29,6 @@ Réglages et cache : `%LOCALAPPDATA%\TarkovPriceCheck`.
 | `crates/app` | Application : capture, overlay, réglages |
 | `assets` | Icône, portraits des marchands, modèle OCR |
 | `docs/images` | Captures de la v1 |
-| `legacy/csharp` | Ancienne version C#/WPF, gardée comme référence |
 
 ## Développement
 
@@ -44,6 +38,9 @@ cargo test -p tpc-core -- --ignored   # test avec la vraie API
 cargo run --release -p tpc-core --example robustness -- /tmp/tpc-cache
 cargo build --release -p tpc-app --target x86_64-pc-windows-gnu   # .exe depuis Linux (mingw-w64)
 ```
+
+La CI (`.forgejo/workflows/ci.yml`) vérifie format, clippy et tests à chaque push. Pousser un tag
+`v*` compile le `.exe` et le joint à une release (pré-release si le tag contient un tiret).
 
 ## Avertissement
 
