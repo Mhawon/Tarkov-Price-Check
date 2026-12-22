@@ -125,7 +125,7 @@ fn reads_a_real_title() {
         format!("{root}/assets/models/ppocrv6_small_rec.txt"),
     )
     .unwrap();
-    let image = image::open(format!("{root}/docs/images/overlay.png"))
+    let image = image::open(format!("{root}/crates/vision/tests/fixtures/v1-overlay.png"))
         .unwrap()
         .to_rgba8();
     let (w, h) = (image.width() as usize, image.height() as usize);

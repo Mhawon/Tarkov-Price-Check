@@ -583,7 +583,7 @@ mod tests {
         let mut image = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 255]));
         if window {
             let source =
-                image::load_from_memory(include_bytes!("../../../docs/images/overlay.png"))
+                image::load_from_memory(include_bytes!("../../vision/tests/fixtures/v1-overlay.png"))
                     .unwrap()
                     .to_rgba8();
             for (x, y) in (0..1060).flat_map(|x| (0..27).map(move |y| (x, y))) {

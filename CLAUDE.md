@@ -49,6 +49,7 @@ Chaîne visée : capture → `find_title_bars` → `Reader::read` → `Matcher::
 - L'outil lit seulement l'écran : pas de lecture mémoire, d'injection ni de touche ou clic simulé (risque BattlEye). Ne pas chercher non plus la fenêtre ou le processus du jeu, ni cacher l'overlay des captures (`WDA_EXCLUDEFROMCAPTURE`).
 - CI : `.forgejo/workflows/ci.yml` (fmt, clippy, tests ; sur tag `v*`, `.exe` joint à une release Forgejo).
 - `captures/` contient des captures du jeu, ignorées par git car potentiellement privées.
+- Documentation publique en anglais (`README.md`), traduite dans `README.fr.md` : garder les deux à jour. Les images de `docs/images` sont recadrées pour ne montrer ni inventaire, ni argent, ni pseudo.
 
 ## Git
 
